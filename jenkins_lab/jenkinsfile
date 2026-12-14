@@ -1,0 +1,269 @@
+
+pipeline {
+    agent any
+
+    triggers {
+        pollSCM('H/2 * * * *')
+    }
+
+    options {
+        skipDefaultCheckout(true)
+        timestamps()
+        disableConcurrentBuilds()
+    }
+
+    environment {
+        FRONTEND_REPO = 'https://github.com/NIDO-MACHINERIES/nidoworkz-frontend.git'
+        BACKEND_REPO  = 'https://github.com/NIDO-MACHINERIES/nidoworkz-backend.git'
+
+        BRANCH = '*/master'
+        GIT_CREDENTIALS = 'github-nidoworkz'
+
+        TRIVY_CACHE_DIR = '/var/jenkins_home/.cache/trivy'
+    }
+
+    stages {
+
+        // ==========================================
+        // CHECKOUT FRONTEND
+        // ==========================================
+
+        stage('Checkout Frontend') {
+            steps {
+                dir('frontend') {
+                    checkout([
+                        $class: 'GitSCM',
+                        branches: [[name: "${BRANCH}"]],
+                        userRemoteConfigs: [[
+                            url: "${FRONTEND_REPO}",
+                            credentialsId: "${GIT_CREDENTIALS}"
+                        ]]
+                    ])
+                }
+            }
+        }
+
+        // ==========================================
+        // CHECKOUT BACKEND
+        // ==========================================
+
+        stage('Checkout Backend') {
+            steps {
+                dir('backend') {
+                    checkout([
+                        $class: 'GitSCM',
+                        branches: [[name: "${BRANCH}"]],
+                        userRemoteConfigs: [[
+                            url: "${BACKEND_REPO}",
+                            credentialsId: "${GIT_CREDENTIALS}"
+                        ]]
+                    ])
+                }
+            }
+        }
+
+        // ==========================================
+        // CHECKOUT SUMMARY
+        // ==========================================
+
+        stage('Checkout Summary') {
+            steps {
+                echo 'Both repositories checked out successfully.'
+
+                sh '''
+                    echo ""
+                    echo "======================================"
+                    echo " FRONTEND COMMIT"
+                    echo "======================================"
+                    git -C frontend log -1 --format="Commit: %h%nAuthor: %an%nDate: %ci%nMessage: %s"
+
+                    echo ""
+                    echo "======================================"
+                    echo " BACKEND COMMIT"
+                    echo "======================================"
+                    git -C backend log -1 --format="Commit: %h%nAuthor: %an%nDate: %ci%nMessage: %s"
+                '''
+            }
+        }
+
+        // ==========================================
+        // TRIVY SECURITY SCAN
+        // ==========================================
+
+        stage('Trivy Security Scan') {
+            steps {
+                script {
+
+                    int scanResult = sh(
+                        script: '''
+                            set +e
+
+                            mkdir -p reports
+
+                            SCAN_FAILED=0
+                            SCAN_ERRORS=0
+
+                            scan_repository() {
+
+                                REPO_NAME="$1"
+                                REPO_PATH="$2"
+
+                                REPORT="reports/${REPO_NAME}-trivy.json"
+
+                                echo ""
+                                echo "=================================================="
+                                echo " SCANNING: ${REPO_NAME}"
+                                echo "=================================================="
+
+                                # ----------------------------------
+                                # READABLE SECURITY SCAN
+                                # ----------------------------------
+
+                                echo ""
+                                echo "[1/2] Running Trivy security scan..."
+
+                                trivy fs \
+                                  --scanners vuln,secret,misconfig \
+                                  --severity HIGH,CRITICAL \
+                                  --format table \
+                                  --exit-code 1 \
+                                  --no-progress \
+                                  "$REPO_PATH"
+
+                                TABLE_STATUS=$?
+
+                                # ----------------------------------
+                                # JSON REPORT GENERATION
+                                # ----------------------------------
+
+                                echo ""
+                                echo "[2/2] Generating JSON report..."
+
+                                trivy fs \
+                                  --scanners vuln,secret,misconfig \
+                                  --format json \
+                                  --exit-code 0 \
+                                  --no-progress \
+                                  --output "$REPORT" \
+                                  "$REPO_PATH"
+
+                                JSON_STATUS=$?
+
+                                # ----------------------------------
+                                # SCAN RESULT
+                                # ----------------------------------
+
+                                echo ""
+                                echo "--------------------------------------------------"
+                                echo " REPOSITORY: ${REPO_NAME}"
+                                echo "--------------------------------------------------"
+
+                                if [ "$JSON_STATUS" -ne 0 ]; then
+
+                                    echo "[ERROR] Trivy scan/report generation failed."
+                                    SCAN_ERRORS=1
+
+                                elif [ "$TABLE_STATUS" -ne 0 ]; then
+
+                                    echo "[FAILED] HIGH / CRITICAL findings detected."
+                                    SCAN_FAILED=1
+
+                                else
+
+                                    echo "[PASSED] No HIGH / CRITICAL findings detected."
+
+                                fi
+
+                                if [ -f "$REPORT" ]; then
+                                    echo "[REPORT] ${REPORT}"
+                                fi
+                            }
+
+                            # ==================================
+                            # SCAN BOTH REPOSITORIES
+                            # ==================================
+
+                            scan_repository "frontend" "frontend"
+
+                            scan_repository "backend" "backend"
+
+                            # ==================================
+                            # FINAL SECURITY SUMMARY
+                            # ==================================
+
+                            echo ""
+                            echo "=================================================="
+                            echo "             SECURITY SCAN SUMMARY"
+                            echo "=================================================="
+
+                            if [ "$SCAN_ERRORS" -ne 0 ]; then
+                                echo "[ERROR] One or more scans could not complete."
+                            fi
+
+                            if [ "$SCAN_FAILED" -ne 0 ]; then
+                                echo "[FAILED] Security vulnerabilities detected."
+                            fi
+
+                            if [ "$SCAN_ERRORS" -eq 0 ] && [ "$SCAN_FAILED" -eq 0 ]; then
+                                echo "[PASSED] Both repositories passed security scanning."
+                            fi
+
+                            echo "=================================================="
+
+                            if [ "$SCAN_ERRORS" -ne 0 ] || [ "$SCAN_FAILED" -ne 0 ]; then
+                                exit 1
+                            fi
+
+                            exit 0
+                        ''',
+                        returnStatus: true
+                    )
+
+                    if (scanResult != 0) {
+                        error('Trivy security scanning failed. Check console logs and reports.')
+                    }
+                }
+            }
+        }
+    }
+
+    // ==========================================
+    // POST BUILD ACTIONS
+    // ==========================================
+
+    post {
+
+        always {
+
+            echo 'Archiving Trivy security reports...'
+
+            archiveArtifacts(
+                artifacts: 'reports/*.json',
+                allowEmptyArchive: true,
+                fingerprint: true
+            )
+        }
+
+        success {
+            echo '''
+            ==========================================
+              PIPELINE SUCCESSFUL
+              Both repositories passed security scan.
+            ==========================================
+            '''
+        }
+
+        failure {
+            echo '''
+            ==========================================
+              PIPELINE FAILED
+              Check Trivy findings and build logs.
+            ==========================================
+            '''
+        }
+
+        aborted {
+            echo 'Pipeline was aborted.'
+        }
+    }
+}

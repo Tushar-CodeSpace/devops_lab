@@ -4,6 +4,7 @@ services:
     image: jenkins/jenkins:latest
     container_name: jenkins
     restart: unless-stopped
+    user: root
 
     ports:
       - "8080:8080"
@@ -14,16 +15,48 @@ services:
 
     environment:
       JAVA_OPTS: "-Djenkins.install.runSetupWizard=true"
+      DEBIAN_FRONTEND: noninteractive
 
     networks:
       - jenkins_network
+
+    entrypoint: ["/bin/bash", "-c"]
+
+    command:
+      - |
+        set -e
+
+        apt-get update
+
+        apt-get install -y --no-install-recommends \
+          curl wget gnupg ca-certificates
+
+        mkdir -p /usr/share/keyrings
+
+        wget -qO- https://aquasecurity.github.io/trivy-repo/deb/public.key \
+          | gpg --batch --yes --dearmor \
+              -o /usr/share/keyrings/trivy.gpg
+
+        echo "deb [signed-by=/usr/share/keyrings/trivy.gpg] https://aquasecurity.github.io/trivy-repo/deb generic main" \
+          > /etc/apt/sources.list.d/trivy.list
+
+        apt-get update
+
+        apt-get install -y --no-install-recommends trivy
+
+        echo "=================================="
+        echo "Trivy installation successful"
+        trivy --version
+        echo "=================================="
+
+        exec /usr/bin/tini -- /usr/local/bin/jenkins.sh
 
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://localhost:8080/login || exit 1"]
       interval: 30s
       timeout: 10s
       retries: 5
-      start_period: 90s
+      start_period: 120s
 
 volumes:
   jenkins_data:
