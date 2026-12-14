@@ -1,0 +1,313 @@
+
+pipeline {
+    agent any
+
+    parameters {
+        string(
+            name: 'CUSTOM_BRANCH',
+            defaultValue: '',
+            description: 'Enter the backend branch to scan (e.g. feature/custom-backend)'
+        )
+    }
+
+    options {
+        skipDefaultCheckout(true)
+        timestamps()
+        disableConcurrentBuilds()
+        buildDiscarder(logRotator(
+            numToKeepStr: '20',
+            artifactNumToKeepStr: '10'
+        ))
+    }
+
+    environment {
+        BACKEND_REPO = 'https://github.com/NIDO-MACHINERIES/nidoworkz-backend.git'
+        GIT_CREDENTIALS = 'github-nidoworkz'
+
+        TRIVY_CACHE_DIR = '/var/jenkins_home/.cache/trivy'
+    }
+
+    stages {
+
+        // ==========================================
+        // VALIDATE BRANCH
+        // ==========================================
+
+        stage('Validate Branch') {
+            steps {
+                script {
+                    def branch = params.CUSTOM_BRANCH?.trim()
+
+                    if (!branch) {
+                        error('CUSTOM_BRANCH is required. Enter a branch name.')
+                    }
+
+                    if (!(branch ==~ /[A-Za-z0-9._\/-]+/) ||
+                        branch.startsWith('/') ||
+                        branch.endsWith('/') ||
+                        branch.contains('..') ||
+                        branch.endsWith('.lock')) {
+                        error("Invalid Git branch name: ${branch}")
+                    }
+
+                    echo "Target branch: ${branch}"
+                }
+            }
+        }
+
+        // ==========================================
+        // CHECKOUT BACKEND
+        // ==========================================
+
+        stage('Checkout Backend') {
+            steps {
+                dir('backend') {
+                    deleteDir()
+
+                    checkout([
+                        $class: 'GitSCM',
+
+                        branches: [[
+                            name: "*/${params.CUSTOM_BRANCH.trim()}"
+                        ]],
+
+                        userRemoteConfigs: [[
+                            url: "${BACKEND_REPO}",
+                            credentialsId: "${GIT_CREDENTIALS}"
+                        ]],
+
+                        extensions: [
+                            [$class: 'CloneOption',
+                             shallow: false,
+                             noTags: false,
+                             timeout: 20]
+                        ]
+                    ])
+                }
+            }
+        }
+
+        // ==========================================
+        // CHECKOUT SUMMARY
+        // ==========================================
+
+        stage('Checkout Summary') {
+            steps {
+                echo 'Backend checkout completed successfully.'
+
+                sh '''
+                    echo ""
+                    echo "=========================================="
+                    echo " BACKEND REPOSITORY INFORMATION"
+                    echo "=========================================="
+
+                    echo "Branch:"
+                    git -C backend branch --show-current
+
+                    echo ""
+                    echo "Latest Commit:"
+                    git -C backend log -1 --format="Commit: %h%nAuthor: %an%nDate: %ci%nMessage: %s"
+
+                    echo ""
+                    echo "Remote:"
+                    git -C backend remote get-url origin
+                '''
+            }
+        }
+
+        // ==========================================
+        // TRIVY SECURITY SCAN
+        // ==========================================
+
+
+stage('Trivy Security Scan') {
+    steps {
+        script {
+            int scanResult = sh(
+                returnStatus: true,
+                script: '''
+                    set +e
+
+                    mkdir -p reports
+
+                    REPO_PATH="backend"
+                    REPORT="reports/backend-trivy.json"
+
+                    echo ""
+                    echo "=================================================="
+                    echo "       BACKEND SECURITY SCAN"
+                    echo "=================================================="
+
+                    if ! command -v trivy >/dev/null 2>&1; then
+                        echo "[ERROR] Trivy is not installed."
+                        exit 2
+                    fi
+
+                    echo "[INFO] Trivy version:"
+                    trivy --version
+
+                    echo ""
+                    echo "[INFO] Selected exclusions:"
+                    echo "  - .git"
+                    echo "  - node_modules"
+                    echo "  - vendor"
+                    echo "  - dist / build / coverage"
+                    echo "  - .env files"
+                    echo "  - private keys and certificates"
+                    echo "  - secret and credential named files"
+
+                    echo ""
+                    echo "=================================================="
+                    echo " [1/2] RUNNING TRIVY SECURITY SCAN"
+                    echo "=================================================="
+
+                    trivy fs \
+                        --scanners vuln,secret,misconfig \
+                        --severity HIGH,CRITICAL \
+                        --format table \
+                        --exit-code 1 \
+                        --no-progress \
+                        --skip-dirs '**/.git' \
+                        --skip-dirs '**/node_modules' \
+                        --skip-dirs '**/vendor' \
+                        --skip-dirs '**/dist' \
+                        --skip-dirs '**/build' \
+                        --skip-dirs '**/coverage' \
+                        --skip-dirs '**/.next' \
+                        --skip-dirs '**/.cache' \
+                        --skip-dirs '**/logs' \
+                        --skip-dirs '**/tmp' \
+                        --skip-files '**/.env' \
+                        --skip-files '**/.env.*' \
+                        --skip-files '**/*.pem' \
+                        --skip-files '**/*.key' \
+                        --skip-files '**/*.p12' \
+                        --skip-files '**/*.pfx' \
+                        --skip-files '**/id_rsa' \
+                        --skip-files '**/id_ed25519' \
+                        --skip-files '**/known_hosts' \
+                        --skip-files '**/authorized_keys' \
+                        --skip-files '**/*secret*' \
+                        --skip-files '**/*credential*' \
+                        "$REPO_PATH"
+
+                    TABLE_STATUS=$?
+
+                    echo ""
+                    echo "=================================================="
+                    echo " [2/2] GENERATING JSON REPORT"
+                    echo "=================================================="
+
+                    trivy fs \
+                        --scanners vuln,secret,misconfig \
+                        --format json \
+                        --exit-code 0 \
+                        --no-progress \
+                        --skip-dirs '**/.git' \
+                        --skip-dirs '**/node_modules' \
+                        --skip-dirs '**/vendor' \
+                        --skip-dirs '**/dist' \
+                        --skip-dirs '**/build' \
+                        --skip-dirs '**/coverage' \
+                        --skip-dirs '**/.next' \
+                        --skip-dirs '**/.cache' \
+                        --skip-dirs '**/logs' \
+                        --skip-dirs '**/tmp' \
+                        --skip-files '**/.env' \
+                        --skip-files '**/.env.*' \
+                        --skip-files '**/*.pem' \
+                        --skip-files '**/*.key' \
+                        --skip-files '**/*.p12' \
+                        --skip-files '**/*.pfx' \
+                        --skip-files '**/id_rsa' \
+                        --skip-files '**/id_ed25519' \
+                        --skip-files '**/known_hosts' \
+                        --skip-files '**/authorized_keys' \
+                        --skip-files '**/*secret*' \
+                        --skip-files '**/*credential*' \
+                        --output "$REPORT" \
+                        "$REPO_PATH"
+
+                    JSON_STATUS=$?
+
+                    echo ""
+                    echo "=================================================="
+                    echo "             SECURITY SCAN SUMMARY"
+                    echo "=================================================="
+
+                    echo "Repository : Backend"
+                    echo "Branch     : $CUSTOM_BRANCH"
+
+                    if [ "$JSON_STATUS" -ne 0 ]; then
+                        echo "Status     : SCAN ERROR"
+                        echo "[ERROR] JSON report generation failed."
+                        exit 2
+                    fi
+
+                    if [ "$TABLE_STATUS" -ne 0 ]; then
+                        echo "Status     : SECURITY ISSUES FOUND"
+                        echo "[FAILED] HIGH / CRITICAL findings detected."
+                    else
+                        echo "Status     : PASSED"
+                        echo "[PASSED] No HIGH / CRITICAL findings detected."
+                    fi
+
+                    echo "Report     : $REPORT"
+                    echo "=================================================="
+
+                    if [ "$TABLE_STATUS" -ne 0 ]; then
+                        exit 1
+                    fi
+
+                    exit 0
+                '''
+            )
+
+            if (scanResult != 0) {
+                error('Backend security scan failed. Check Trivy findings and reports.')
+            }
+        }
+    }
+}
+
+
+    }
+
+    // ==========================================
+    // POST BUILD ACTIONS
+    // ==========================================
+
+    post {
+
+        always {
+            echo 'Archiving backend security report...'
+
+            archiveArtifacts(
+                artifacts: 'reports/backend-trivy.json',
+                allowEmptyArchive: true,
+                fingerprint: true
+            )
+        }
+
+        success {
+            echo '''
+            ==========================================
+              BACKEND SECURITY SCAN PASSED
+            ==========================================
+            '''
+        }
+
+        failure {
+            echo '''
+            ==========================================
+              BACKEND SECURITY SCAN FAILED
+              Check Trivy findings and build logs.
+            ==========================================
+            '''
+        }
+
+        aborted {
+            echo 'Backend security scan was aborted.'
+        }
+    }
+}
